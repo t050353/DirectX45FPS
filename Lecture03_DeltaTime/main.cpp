@@ -1,93 +1,185 @@
-/*
-================================================================================
- [핵심 개념: Delta Time (Δt) - 게임 엔진의 시간 동기화]
-================================================================================
+#pragma comment(linker, "/entry:WinMainCRTStartup /subsystem:console")
+#include <windows.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <stdio.h>
+#include <timeapi.h> // timeBeginPeriod 사용을 위해 추가
 
- 1. 'Delta(Δ)'의 어원과 의미
-    - 수학/물리에서 그리스 문자 Δ(Delta)는 '차이' 또는 '변화량'을 의미함.
-    - 게임에서 Delta Time(Δt) = (현재 프레임 시간 - 이전 프레임 시간).
-    - 즉, "한 프레임을 실행하는 데 걸린 실제 시간 간격"을 뜻함.
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "winmm.lib") // 타이머 정밀도 설정용 라이브러리
 
- 2. 왜 Delta Time이 필요한가? (프레임 독립성: Frame Rate Independence)
-    - 성능이 다른 컴퓨터(슈퍼컴 vs 똥컴)에서 게임 속도는 동일해야 함.
-    - [틀린 방식]: Position += Speed;
-      -> 1초에 100번 루프 도는 컴은 100만큼 이동, 10번 도는 컴은 10만큼 이동 (불공평!)
-    - [옳은 방식]: Position += Speed * DeltaTime;
-      -> 루프 횟수가 달라도 '실제 흐른 시간'을 곱해주면 1초 뒤 이동 거리는 정확히 같아짐.
+// --- 전역 변수 및 구조체 (기존 유지) ---
+ID3D11Device* g_pd3dDevice = nullptr;
+ID3D11DeviceContext* g_pImmediateContext = nullptr;
+IDXGISwapChain* g_pSwapChain = nullptr;
+ID3D11RenderTargetView* g_pRenderTargetView = nullptr;
 
- 3. 물리적 비유 (현실 세계의 동기화)
-    - 시속 60km로 달리는 차는 1시간(Δt) 동안 60km를 가고, 1분(Δt) 동안 1km를 감.
-    - Delta Time은 우리 게임 속 물체가 '현실의 시간 흐름'에 맞춰 움직이게 만드는 마법의 숫자임.
+float g_PosX = 0.0f;
+int g_KeyState[256] = { 0 };
 
- 4. 데이터 타입과 단위
-    - 단위: 주로 '초(Second)' 단위를 사용함 (예: 0.016s).
-    - 타입: 소수점 아래 정밀도가 중요하므로 float 또는 double을 사용함.
-
- 5. 구현 시 주의사항 (Clamping)
-    - 컴퓨터가 순간적으로 렉(Lag)이 걸려 DeltaTime이 너무 커지면(예: 1초 이상),
-      물체가 벽을 뚫고 텔레포트하는 버그가 생길 수 있음.
-    - 그래서 엔진에서는 보통 dt = min(dt, 0.1f) 정도로 최대치를 제한하는 처리를 함.
-================================================================================
-*/
-
-#include <iostream>
-#include <chrono> // C++ 표준 시간 라이브러리
-#include <thread>
-
-/*
- * [C++ 스타일 강의 포인트 1: std::chrono의 구조]
- * - time_point: 특정 시점 (오늘 12시 00분 01초)
- * - duration: 시간의 양 (5초 동안)
- * - clock: 시간의 기준 (steady_clock: 게임처럼 역전되지 않는 일정한 시계)
- */
-
-class CPPGameTimer {
-public:
-    CPPGameTimer() {
-        // 현재 시점으로 초기화
-        prevTime = std::chrono::steady_clock::now();
-    }
-
-    // 매 프레임마다 호출하여 델타 타임을 반환함.
-    float Update() {
-        // 1. 현재 시점 기록
-        auto currentTime = std::chrono::steady_clock::now();
-
-        /*
-         * [C++ 스타일 강의 포인트 2: Duration 계산]
-         * - 두 시점(time_point)을 빼면 기간(duration)이 나옴.
-         * - duration_cast를 통해 우리가 원하는 단위(초, 밀리초 등)로 변환함.
-         */
-        std::chrono::duration<float> frameTime = currentTime - prevTime;
-
-        // 2. 계산된 시간 간격을 멤버 변수에 저장
-        deltaTime = frameTime.count();
-
-        // 3. 이전 시점 갱신
-        prevTime = currentTime;
-
-        return deltaTime;
-    }
-
-    float GetDeltaTime() const { return deltaTime; }
-
-private:
-    std::chrono::steady_clock::time_point prevTime;
-    float deltaTime = 0.0f;
+struct Vertex {
+    float x, y, z;
+    float r, g, b, a;
 };
 
-int main() {
-    CPPGameTimer timer;
+const char* shaderSource = R"(
+struct VS_INPUT { float3 pos : POSITION; float4 col : COLOR; };
+struct PS_INPUT { float4 pos : SV_POSITION; float4 col : COLOR; };
+PS_INPUT VS(VS_INPUT input) {
+    PS_INPUT output;
+    output.pos = float4(input.pos, 1.0f);
+    output.col = input.col;
+    return output;
+}
+float4 PS(PS_INPUT input) : SV_Target { return input.col; }
+)";
 
-    std::cout << "C++ STL chrono 타이머 테스트 시작" << std::endl;
+LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_KEYDOWN: if (wParam < 256) g_KeyState[wParam] = 1; break;
+    case WM_KEYUP:   if (wParam < 256) g_KeyState[wParam] = 0; break;
+    case WM_DESTROY: PostQuitMessage(0); break;
+    default: return DefWindowProc(hWnd, message, wParam, lParam);
+    }
+    return 0;
+}
 
-    for (int i = 0; i < 10; ++i) {
-        float dt = timer.Update();
-        std::cout << "프레임 간격(dt): " << dt << "s" << std::endl;
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    // [시스템 설정] 윈도우 타이머 정밀도를 1ms로 강제 상향 (CPU 휴식의 정확도 상승)
+    timeBeginPeriod(1);
 
-        // 테스트를 위해 의도적으로 루프를 지연시킴
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // 1. 윈도우 초기화
+    WNDCLASSEX wcex = { sizeof(WNDCLASSEX), CS_HREDRAW | CS_VREDRAW, WndProc, 0, 0, hInstance,
+                        nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"DX11_Hybrid_Loop", nullptr };
+    RegisterClassEx(&wcex);
+    HWND hWnd = CreateWindow(L"DX11_Hybrid_Loop", L"DX11 45 FPS (Hybrid Sleep)", WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr, hInstance, nullptr);
+    ShowWindow(hWnd, nCmdShow);
+
+    // 2. DX11 초기화 (스왑 체인 등)
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    sd.BufferCount = 1; sd.BufferDesc.Width = 800; sd.BufferDesc.Height = 600;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = hWnd; sd.SampleDesc.Count = 1; sd.Windowed = TRUE;
+
+    D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+        D3D11_SDK_VERSION, &sd, &g_pSwapChain, &g_pd3dDevice, nullptr, &g_pImmediateContext);
+
+    ID3D11Texture2D* pBackBuffer = nullptr;
+    g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
+    g_pd3dDevice->CreateRenderTargetView(pBackBuffer, nullptr, &g_pRenderTargetView);
+    pBackBuffer->Release();
+
+    // 셰이더 및 버퍼 설정 (삼각형 데이터 등)
+    ID3DBlob* vsBlob, * psBlob;
+    D3DCompile(shaderSource, strlen(shaderSource), nullptr, nullptr, nullptr, "VS", "vs_4_0", 0, 0, &vsBlob, nullptr);
+    D3DCompile(shaderSource, strlen(shaderSource), nullptr, nullptr, nullptr, "PS", "ps_4_0", 0, 0, &psBlob, nullptr);
+    ID3D11VertexShader* vShader; ID3D11PixelShader* pShader;
+    g_pd3dDevice->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vShader);
+    g_pd3dDevice->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &pShader);
+
+    D3D11_INPUT_ELEMENT_DESC layout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+        { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+    };
+    ID3D11InputLayout* pInputLayout;
+    g_pd3dDevice->CreateInputLayout(layout, 2, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &pInputLayout);
+    ID3D11Buffer* pVBuffer;
+    D3D11_BUFFER_DESC bd = { sizeof(Vertex) * 6, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+    g_pd3dDevice->CreateBuffer(&bd, nullptr, &pVBuffer);
+
+    // --- [FPS 및 시간 제어 변수] ---
+    LARGE_INTEGER freq, start, end;
+    QueryPerformanceFrequency(&freq);
+
+    const double targetFPS = 45.0;
+    const double targetFrameTime = 1.0 / targetFPS; // 약 0.02222초
+
+    double totalTime = 0.0;
+    int frameCount = 0;
+    bool isFirstFrame = true;
+
+    // 4. 게임 루프
+    MSG msg = { 0 };
+    while (WM_QUIT != msg.message) {
+        if (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+        }
+        else {
+            // [A] 프레임 시작 시간 기록
+            QueryPerformanceCounter(&start);
+
+            // --- 1. Update ---
+            if (g_KeyState['A']) g_PosX -= 0.02f;
+            if (g_KeyState['D']) g_PosX += 0.02f;
+            if (g_PosX < -0.5f) g_PosX = -0.5f;
+            if (g_PosX > 0.5f)  g_PosX = 0.5f;
+
+            // --- 2. Render ---
+            float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
+            g_pImmediateContext->ClearRenderTargetView(g_pRenderTargetView, clearColor);
+
+            Vertex vertices[] = {
+                {  0.0f + g_PosX,  0.5f, 0.5f, 1,0,0,1 }, {  0.5f + g_PosX, -0.5f, 0.5f, 0,1,0,1 }, { -0.5f + g_PosX, -0.5f, 0.5f, 0,0,1,1 },
+                {  0.0f + g_PosX, -0.7f, 0.5f, 1,1,1,1 }, { -0.5f + g_PosX,  0.3f, 0.5f, 1,1,1,1 }, {  0.5f + g_PosX,  0.3f, 0.5f, 1,1,1,1 },
+            };
+            g_pImmediateContext->UpdateSubresource(pVBuffer, 0, nullptr, vertices, 0, 0);
+            g_pImmediateContext->OMSetRenderTargets(1, &g_pRenderTargetView, nullptr);
+            D3D11_VIEWPORT vp = { 0, 0, 800, 600, 0.0f, 1.0f };
+            g_pImmediateContext->RSSetViewports(1, &vp);
+            g_pImmediateContext->IASetInputLayout(pInputLayout);
+            UINT stride = sizeof(Vertex), offset = 0;
+            g_pImmediateContext->IASetVertexBuffers(0, 1, &pVBuffer, &stride, &offset);
+            g_pImmediateContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            g_pImmediateContext->VSSetShader(vShader, nullptr, 0);
+            g_pImmediateContext->PSSetShader(pShader, nullptr, 0);
+            g_pImmediateContext->Draw(6, 0);
+
+            g_pSwapChain->Present(0, 0);
+
+            // [핵심] 3. 효율적인 하이브리드 대기 (Efficiency & Precision)
+            double elapsed = 0.0;
+            while (true) {
+                QueryPerformanceCounter(&end);
+                elapsed = (double)(end.QuadPart - start.QuadPart) / freq.QuadPart;
+
+                if (elapsed >= targetFrameTime) break; // 목표 시간 도달 시 탈출
+
+                // 남은 시간이 2ms 이상이면 CPU를 쉬게 함(Sleep)
+                // 남은 시간이 2ms 미만이면 정밀도를 위해 미친듯이 시계를 봄(Busy-Wait)
+                double timeLeft = targetFrameTime - elapsed;
+                if (timeLeft > 0.002) {
+                    Sleep(1);
+                }
+            }
+
+            // [C] 측정 및 통계
+            double frameDuration = elapsed;
+            if (isFirstFrame) { isFirstFrame = false; }
+            else { totalTime += frameDuration; frameCount++; }
+
+            static double titleTimer = 0;
+            titleTimer += frameDuration;
+            if (titleTimer >= 1.0) {
+                wchar_t title[100];
+                swprintf_s(title, L"DX11 Hybrid - Live FPS: %.2f", (double)frameCount / totalTime);
+                SetWindowText(hWnd, title);
+                titleTimer = 0;
+            }
+        }
     }
 
-    return 0;
+    // 종료 시 타이머 설정 해제 및 자원 해제
+    timeEndPeriod(1);
+    if (pVBuffer) pVBuffer->Release(); if (pInputLayout) pInputLayout->Release();
+    if (vShader) vShader->Release(); if (pShader) pShader->Release();
+    if (g_pRenderTargetView) g_pRenderTargetView->Release();
+    if (g_pSwapChain) g_pSwapChain->Release();
+    if (g_pd3dDevice) g_pd3dDevice->Release();
+
+    return (int)msg.wParam;
 }
