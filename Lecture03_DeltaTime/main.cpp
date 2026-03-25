@@ -3,33 +3,54 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <stdio.h>
-#include <timeapi.h> // timeBeginPeriod 사용을 위해 추가
+#include <timeapi.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
-#pragma comment(lib, "winmm.lib") // 타이머 정밀도 설정용 라이브러리
+#pragma comment(lib, "winmm.lib")
 
-// --- 전역 변수 및 구조체 (기존 유지) ---
-ID3D11Device* g_pd3dDevice = nullptr;
-ID3D11DeviceContext* g_pImmediateContext = nullptr;
-IDXGISwapChain* g_pSwapChain = nullptr;
-ID3D11RenderTargetView* g_pRenderTargetView = nullptr;
-
-float g_PosX = 0.0f;
-int g_KeyState[256] = { 0 };
-
+// --- 구조체 정의 ---
 struct Vertex {
     float x, y, z;
     float r, g, b, a;
 };
 
+// [보완] GPU로 위치 값만 보낼 상수 버퍼 구조체 (16바이트 정렬 필요)
+struct ConstantBuffer {
+    float offsetX;
+    float offsetY;
+    float padding[2];
+};
+
+// --- 전역 변수 ---
+ID3D11Device* g_pd3dDevice = nullptr;
+ID3D11DeviceContext* g_pImmediateContext = nullptr;
+IDXGISwapChain* g_pSwapChain = nullptr;
+ID3D11RenderTargetView* g_pRenderTargetView = nullptr;
+ID3D11Buffer* g_pConstantBuffer = nullptr; // 보완된 상수 버퍼
+
+float g_PosX = 0.0f;
+float g_PosY = 0.0f;
+float g_MoveSpeed = 1.5f;
+int g_KeyState[256] = { 0 };
+
+void MoveCursorToTop() {
+    COORD pos = { 0, 0 };
+    SetConsoleCursorPosition(GetStdHandle(STD_OUTPUT_HANDLE), pos);
+}
+
+// [보완] 셰이더에서 Offset 값을 받아 위치를 계산하도록 수정
 const char* shaderSource = R"(
+cbuffer ConstantBuffer : register(b0) {
+    float offsetX;
+    float offsetY;
+};
 struct VS_INPUT { float3 pos : POSITION; float4 col : COLOR; };
 struct PS_INPUT { float4 pos : SV_POSITION; float4 col : COLOR; };
 PS_INPUT VS(VS_INPUT input) {
     PS_INPUT output;
-    output.pos = float4(input.pos, 1.0f);
+    output.pos = float4(input.pos.x + offsetX, input.pos.y + offsetY, input.pos.z, 1.0f);
     output.col = input.col;
     return output;
 }
@@ -47,20 +68,23 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
-    // [시스템 설정] 윈도우 타이머 정밀도를 1ms로 강제 상향 (CPU 휴식의 정확도 상승)
     timeBeginPeriod(1);
 
-    // 1. 윈도우 초기화
     WNDCLASSEX wcex = { sizeof(WNDCLASSEX), CS_HREDRAW | CS_VREDRAW, WndProc, 0, 0, hInstance,
-                        nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"DX11_Hybrid_Loop", nullptr };
+                        nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"DX11_Presentation", nullptr };
     RegisterClassEx(&wcex);
-    HWND hWnd = CreateWindow(L"DX11_Hybrid_Loop", L"DX11 45 FPS (Hybrid Sleep)", WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr, hInstance, nullptr);
+
+    RECT rc = { 0, 0, 600, 600 };
+    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+
+    HWND hWnd = CreateWindow(L"DX11_Presentation", L"DX11 Optimized - Symmetric Hexagram", WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        rc.right - rc.left, rc.bottom - rc.top,
+        nullptr, nullptr, hInstance, nullptr);
     ShowWindow(hWnd, nCmdShow);
 
-    // 2. DX11 초기화 (스왑 체인 등)
     DXGI_SWAP_CHAIN_DESC sd = {};
-    sd.BufferCount = 1; sd.BufferDesc.Width = 800; sd.BufferDesc.Height = 600;
+    sd.BufferCount = 1; sd.BufferDesc.Width = 600; sd.BufferDesc.Height = 600;
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow = hWnd; sd.SampleDesc.Count = 1; sd.Windowed = TRUE;
@@ -73,7 +97,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     g_pd3dDevice->CreateRenderTargetView(pBackBuffer, nullptr, &g_pRenderTargetView);
     pBackBuffer->Release();
 
-    // 셰이더 및 버퍼 설정 (삼각형 데이터 등)
     ID3DBlob* vsBlob, * psBlob;
     D3DCompile(shaderSource, strlen(shaderSource), nullptr, nullptr, nullptr, "VS", "vs_4_0", 0, 0, &vsBlob, nullptr);
     D3DCompile(shaderSource, strlen(shaderSource), nullptr, nullptr, nullptr, "PS", "ps_4_0", 0, 0, &psBlob, nullptr);
@@ -87,22 +110,29 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     };
     ID3D11InputLayout* pInputLayout;
     g_pd3dDevice->CreateInputLayout(layout, 2, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &pInputLayout);
+
+    // [보완] 정점 데이터를 GPU 전용 버퍼(IMMUTABLE)로 생성 (성능 최상)
+    Vertex vertices[] = {
+        {  0.0f,  0.6f, 0.5f, 1,0,0,1 }, {  0.5f, -0.3f, 0.5f, 0,1,0,1 }, { -0.5f, -0.3f, 0.5f, 0,0,1,1 },
+        {  0.0f, -0.6f, 0.5f, 1,1,1,1 }, { -0.5f,  0.3f, 0.5f, 1,1,1,1 }, {  0.5f,  0.3f, 0.5f, 1,1,1,1 },
+    };
+    D3D11_BUFFER_DESC bd = { sizeof(vertices), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
+    D3D11_SUBRESOURCE_DATA initData = { vertices, 0, 0 };
     ID3D11Buffer* pVBuffer;
-    D3D11_BUFFER_DESC bd = { sizeof(Vertex) * 6, D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
-    g_pd3dDevice->CreateBuffer(&bd, nullptr, &pVBuffer);
+    g_pd3dDevice->CreateBuffer(&bd, &initData, &pVBuffer);
 
-    // --- [FPS 및 시간 제어 변수] ---
-    LARGE_INTEGER freq, start, end;
+    // [보완] 상수 버퍼 생성 (위치 정보 전송용)
+    D3D11_BUFFER_DESC cbd = { sizeof(ConstantBuffer), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+    g_pd3dDevice->CreateBuffer(&cbd, nullptr, &g_pConstantBuffer);
+
+    LARGE_INTEGER freq, prevTime, currTime;
     QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&prevTime);
 
-    const double targetFPS = 45.0;
-    const double targetFrameTime = 1.0 / targetFPS; // 약 0.02222초
+    const float targetFrameTime = 1.0f / 45.0f;
+    float monitorTimer = 0;
+    float lastFPS = 0;
 
-    double totalTime = 0.0;
-    int frameCount = 0;
-    bool isFirstFrame = true;
-
-    // 4. 게임 루프
     MSG msg = { 0 };
     while (WM_QUIT != msg.message) {
         if (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -110,71 +140,70 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             DispatchMessage(&msg);
         }
         else {
-            // [A] 프레임 시작 시간 기록
-            QueryPerformanceCounter(&start);
+            float deltaTime;
+            while (true) {
+                QueryPerformanceCounter(&currTime);
+                deltaTime = (float)(currTime.QuadPart - prevTime.QuadPart) / freq.QuadPart;
+                if (deltaTime >= targetFrameTime) break;
+                // [보완] CPU 휴식 유도 (CPU 점유율 급감)
+                if ((targetFrameTime - deltaTime) * 1000.0f > 1.0f) Sleep(1);
+            }
+            prevTime = currTime;
 
-            // --- 1. Update ---
-            if (g_KeyState['A']) g_PosX -= 0.02f;
-            if (g_KeyState['D']) g_PosX += 0.02f;
-            if (g_PosX < -0.5f) g_PosX = -0.5f;
-            if (g_PosX > 0.5f)  g_PosX = 0.5f;
+            if (g_KeyState['A']) g_PosX -= g_MoveSpeed * deltaTime;
+            if (g_KeyState['D']) g_PosX += g_MoveSpeed * deltaTime;
+            if (g_KeyState['W']) g_PosY += g_MoveSpeed * deltaTime;
+            if (g_KeyState['S']) g_PosY -= g_MoveSpeed * deltaTime;
 
-            // --- 2. Render ---
+            if (g_PosX < -0.5f) g_PosX = -0.5f; if (g_PosX > 0.5f)  g_PosX = 0.5f;
+            if (g_PosY < -0.4f) g_PosY = -0.4f; if (g_PosY > 0.4f)  g_PosY = 0.4f;
+
+            // [보완] GPU로 위치 값만 업데이트 (UpdateSubresource보다 빠름)
+            D3D11_MAPPED_SUBRESOURCE mappedResource;
+            g_pImmediateContext->Map(g_pConstantBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource);
+            ConstantBuffer* cb = (ConstantBuffer*)mappedResource.pData;
+            cb->offsetX = g_PosX;
+            cb->offsetY = g_PosY;
+            g_pImmediateContext->Unmap(g_pConstantBuffer, 0);
+
             float clearColor[] = { 0.1f, 0.1f, 0.1f, 1.0f };
             g_pImmediateContext->ClearRenderTargetView(g_pRenderTargetView, clearColor);
 
-            Vertex vertices[] = {
-                {  0.0f + g_PosX,  0.5f, 0.5f, 1,0,0,1 }, {  0.5f + g_PosX, -0.5f, 0.5f, 0,1,0,1 }, { -0.5f + g_PosX, -0.5f, 0.5f, 0,0,1,1 },
-                {  0.0f + g_PosX, -0.7f, 0.5f, 1,1,1,1 }, { -0.5f + g_PosX,  0.3f, 0.5f, 1,1,1,1 }, {  0.5f + g_PosX,  0.3f, 0.5f, 1,1,1,1 },
-            };
-            g_pImmediateContext->UpdateSubresource(pVBuffer, 0, nullptr, vertices, 0, 0);
             g_pImmediateContext->OMSetRenderTargets(1, &g_pRenderTargetView, nullptr);
-            D3D11_VIEWPORT vp = { 0, 0, 800, 600, 0.0f, 1.0f };
+            D3D11_VIEWPORT vp = { 0, 0, 600, 600, 0.0f, 1.0f };
             g_pImmediateContext->RSSetViewports(1, &vp);
             g_pImmediateContext->IASetInputLayout(pInputLayout);
             UINT stride = sizeof(Vertex), offset = 0;
             g_pImmediateContext->IASetVertexBuffers(0, 1, &pVBuffer, &stride, &offset);
             g_pImmediateContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+            // 상수 버퍼 연결
+            g_pImmediateContext->VSSetConstantBuffers(0, 1, &g_pConstantBuffer);
             g_pImmediateContext->VSSetShader(vShader, nullptr, 0);
             g_pImmediateContext->PSSetShader(pShader, nullptr, 0);
             g_pImmediateContext->Draw(6, 0);
 
-            g_pSwapChain->Present(0, 0);
+            g_pSwapChain->Present(1, 0); // VSync를 켜서 모니터와 동기화 (선택 사항)
 
-            // [핵심] 3. 효율적인 하이브리드 대기 (Efficiency & Precision)
-            double elapsed = 0.0;
-            while (true) {
-                QueryPerformanceCounter(&end);
-                elapsed = (double)(end.QuadPart - start.QuadPart) / freq.QuadPart;
+            MoveCursorToTop();
+            printf("==========================================\n");
+            printf("    OPTIMIZED DX11 ENGINE MONITOR        \n");
+            printf("==========================================\n");
+            printf(" [DeltaTime] : %10.6f seconds (Live) \n", deltaTime);
 
-                if (elapsed >= targetFrameTime) break; // 목표 시간 도달 시 탈출
-
-                // 남은 시간이 2ms 이상이면 CPU를 쉬게 함(Sleep)
-                // 남은 시간이 2ms 미만이면 정밀도를 위해 미친듯이 시계를 봄(Busy-Wait)
-                double timeLeft = targetFrameTime - elapsed;
-                if (timeLeft > 0.002) {
-                    Sleep(1);
-                }
+            monitorTimer += deltaTime;
+            if (monitorTimer >= 1.0f) {
+                lastFPS = 1.0f / deltaTime;
+                monitorTimer = 0;
             }
-
-            // [C] 측정 및 통계
-            double frameDuration = elapsed;
-            if (isFirstFrame) { isFirstFrame = false; }
-            else { totalTime += frameDuration; frameCount++; }
-
-            static double titleTimer = 0;
-            titleTimer += frameDuration;
-            if (titleTimer >= 1.0) {
-                wchar_t title[100];
-                swprintf_s(title, L"DX11 Hybrid - Live FPS: %.2f", (double)frameCount / totalTime);
-                SetWindowText(hWnd, title);
-                titleTimer = 0;
-            }
+            printf(" [Live FPS ] : %10.2f / 45.00       \n", lastFPS);
+            printf(" [Position ] : X: %4.2f, Y: %4.2f     \n", g_PosX, g_PosY);
+            printf("==========================================\n");
         }
     }
 
-    // 종료 시 타이머 설정 해제 및 자원 해제
     timeEndPeriod(1);
+    if (g_pConstantBuffer) g_pConstantBuffer->Release();
     if (pVBuffer) pVBuffer->Release(); if (pInputLayout) pInputLayout->Release();
     if (vShader) vShader->Release(); if (pShader) pShader->Release();
     if (g_pRenderTargetView) g_pRenderTargetView->Release();
